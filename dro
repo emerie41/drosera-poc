@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.17;
+
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+
+/// @title Validator Registry
+/// @notice Stateful storage for validator activity.
+/// @dev Keeps track of validators, proposals, and uptime pulses.
+contract ValidatorRegistry {
+    using ECDSA for bytes32;
+
+    struct Proposal {
+        bytes32 proposalHash;
+        uint256 blockHeight;
+        address signer;
+    }
+
+    struct Uptime {
+        uint256 blockHeight;
+        bool up;
+    }
+
+    mapping(address => bool) public validators;
+    Proposal[] public proposals;
+    mapping(address => Uptime[]) public uptimes;
+
+    event ValidatorRegistered(address indexed validator);
+    event ValidatorDeregistered(address indexed validator);
+    event ProposalSubmitted(address indexed validator, bytes32 proposalHash, uint256 blockHeight);
+    event UptimeRecorded(address indexed validator, uint256 blockHeight, bool up);
+
+    modifier onlyValidator() {
+        require(validators[msg.sender], "Not a validator");
+        _;
+    }
+
+    function registerValidator(address validator) external {
+        validators[validator] = true;
+        emit ValidatorRegistered(validator);
+    }
+
+    function deregisterValidator(address validator) external {
+        validators[validator] = false;
+        emit ValidatorDeregistered(validator);
+    }
+
+    function submitProposal(bytes32 proposalHash, uint256 blockHeight, bytes calldata sig) external onlyValidator {
+        // ECDSA check: message = keccak256(proposalHash, blockHeight)
+        bytes32 digest = keccak256(abi.encodePacked(proposalHash, blockHeight)).toEthSignedMessageHash();
+        address signer = digest.recover(sig);
+        require(validators[signer], "Invalid signature or not validator");
+
+        proposals.push(Proposal(proposalHash, blockHeight, signer));
+        emit ProposalSubmitted(signer, proposalHash, blockHeight);
+    }
+
+    function recordUptime(uint256 blockHeight, bool up) external onlyValidator {
+        uptimes[msg.sender].push(Uptime(blockHeight, up));
+        emit UptimeRecorded(msg.sender, blockHeight, up);
+    }
+
+    // Views used by the Trap
+    function getProposals() external view returns (Proposal[] memory) {
+        return proposals;
+    }
+
+    function getUptimes(address validator) external view returns (Uptime[] memory) {
+        return uptimes[validator];
+    }
+}
+
+
+/// @title Validator Collusion Trap
+/// @notice Drosera-compliant stateless trap.
+/// @dev Uses data from ValidatorRegistry, does not hold storage.
+contract ValidatorCollusionTrap {
+    using ECDSA for bytes32;
+
+    ValidatorRegistry public registry;
+
+    constructor(address _registry) {
+        registry = ValidatorRegistry(_registry);
+    }
+
+    /// @notice Collect evidence data (stateless)
+    /// @dev Returns serialized proposals for Drosera.
+    function collect() external view returns (bytes memory) {
+        ValidatorRegistry.Proposal[] memory proposals = registry.getProposals();
+        return abi.encode(proposals);
+    }
+
+    /// @notice Should Drosera responder act?
+    /// @param data ABI-encoded proposals array
+    /// @return flag True if suspicious clustering is found
+    /// @return evidence Encoded evidence for responder
+    function shouldRespond(bytes calldata data) external pure returns (bool flag, bytes memory evidence) {
+        ValidatorRegistry.Proposal[] memory proposals = abi.decode(data, (ValidatorRegistry.Proposal[]));
+
+        // Example heuristic: two proposals with same hash + height but different signer
+        for (uint256 i = 0; i < proposals.length; i++) {
+            for (uint256 j = i + 1; j < proposals.length; j++) {
+                if (
+                    proposals[i].proposalHash == proposals[j].proposalHash &&
+                    proposals[i].blockHeight == proposals[j].blockHeight &&
+                    proposals[i].signer != proposals[j].signer
+                ) {
+                    return (true, abi.encode(proposals[i], proposals[j]));
+                }
+            }
+        }
+
+        return (false, "");
+    }
+}
